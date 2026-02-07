@@ -1,0 +1,121 @@
+CREATE SCHEMA IF NOT EXISTS bronze;
+CREATE SCHEMA IF NOT EXISTS silver;
+CREATE SCHEMA IF NOT EXISTS gold;
+
+CREATE TABLE bronze.customer (
+    customer_id TEXT,
+    first_name TEXT,
+    last_name TEXT,
+    gender TEXT,
+    birth_date TEXT,
+    city TEXT,
+    flag_is_vip TEXT
+);
+
+CREATE TABLE bronze.card (
+    card_id TEXT,
+    customer_id TEXT,
+    card_number TEXT,
+    card_type TEXT,
+    status TEXT
+);
+
+CREATE TABLE bronze.card_transactions (
+    transaction_id TEXT,
+    card_id TEXT,
+    amount TEXT,
+    currency TEXT,
+    merchant_category TEXT,
+    transaction_date TEXT
+);
+
+select * from bronze.customer;
+
+-- ALTER TABLE bronze.customer RENAME COLUMN "c1" TO customer_id;
+-- ALTER TABLE bronze.customer RENAME COLUMN "c2" TO first_name;
+-- ALTER TABLE bronze.customer RENAME COLUMN "c3" TO last_name;
+-- ALTER TABLE bronze.customer RENAME COLUMN "c4" TO gender;
+-- ALTER TABLE bronze.customer RENAME COLUMN "c5" TO birth_date;
+-- ALTER TABLE bronze.customer RENAME COLUMN "c6" TO city;
+-- ALTER TABLE bronze.customer RENAME COLUMN "c7" TO flag_is_vip;
+
+CREATE TABLE silver.dim_card_stg AS
+SELECT
+    card_id,
+    customer_id,
+    substring(card_number::TEXT, 1, 4) || '********' || substring(card_number::TEXT, 13, 4) AS card_number_masked,
+    card_type,
+    status
+FROM bronze.card;
+
+CREATE TABLE silver.dim_customer_stg AS
+SELECT
+    customer_id,
+    first_name,
+    last_name,
+    gender,
+    birth_date::DATE,
+    city,
+    CASE WHEN flag_is_vip = 'Y' THEN TRUE ELSE FALSE END as is_vip
+FROM bronze.customer;
+
+CREATE TABLE silver.fact_card_transactions_stg AS
+SELECT
+    transaction_id,
+    card_id,
+    amount::DECIMAL(10,2),
+    currency,
+    merchant_category,
+    transaction_date::DATE
+FROM bronze.card_transactions;
+
+CREATE TABLE gold.dm_customer_summary AS
+WITH card_metrics AS (
+    SELECT
+        customer_id,
+        COUNT(card_id) as cards_count,
+        COUNT(card_id) FILTER (WHERE status = 'ACTIVE') as active_cards_count
+    FROM silver.dim_card_stg
+    GROUP BY customer_id
+),
+txn_metrics AS (
+    SELECT
+        c.customer_id,
+        SUM(t.amount) as total_amount_all_time,
+        COUNT(t.transaction_id) as transaction_count_all_time,
+        MIN(t.transaction_date) as first_transaction_date,
+        MAX(t.transaction_date) as last_transaction_date
+    FROM silver.dim_card_stg c
+    JOIN silver.fact_card_transactions_stg t ON c.card_id = t.card_id
+    GROUP BY c.customer_id
+)
+SELECT
+    cust.customer_id,
+    CURRENT_DATE as etl_date,
+    COALESCE(cm.cards_count, 0) as cards_count,
+    COALESCE(cm.active_cards_count, 0) as active_cards_count,
+    COALESCE(tm.total_amount_all_time, 0) as total_amount_all_time,
+    COALESCE(tm.transaction_count_all_time, 0) as transaction_count_all_time,
+    tm.first_transaction_date,
+    tm.last_transaction_date,
+    (CURRENT_DATE - tm.last_transaction_date) as days_since_last_txn
+FROM silver.dim_customer_stg cust
+LEFT JOIN card_metrics cm ON cust.customer_id = cm.customer_id
+LEFT JOIN txn_metrics tm ON cust.customer_id = tm.customer_id
+WHERE cust.is_vip IS FALSE;
+
+select * from bronze.customer;
+select * from bronze.card;
+select * from bronze.card_transactions;
+
+select * from silver.dim_card_stg;
+select * from silver.dim_customer_stg;
+select * from silver.fact_card_transactions_stg;
+
+select * from gold.dm_customer_summary;
+
+SELECT current_database(), current_schema();
+
+SELECT table_schema, table_name
+FROM information_schema.tables
+WHERE table_name = 'dim_customer_stg';
